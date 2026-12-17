@@ -1,9 +1,7 @@
 mod app;
-mod browse;
-mod config;
-mod ssh;
 
 use eframe::egui;
+use laits_backup::{browse, config, ssh};
 
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
