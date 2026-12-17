@@ -129,8 +129,9 @@ pub fn find_mut<'a>(nodes: &'a mut [Node], path: &str) -> Option<&'a mut Node> {
 /// Levels below a mount point that the directory index covers.
 pub const INDEX_DEPTH: usize = 4;
 
-/// True when `path` is `mount` or lies at most `INDEX_DEPTH` levels below it,
-/// which is what the index walk stores.
+/// True when the index can list the children of `path`: `path` is `mount` or
+/// lies fewer than `INDEX_DEPTH` levels below it. Children sit one level deeper,
+/// and the index stores directories only down to `INDEX_DEPTH`.
 pub fn use_index(mount: &str, path: &str) -> bool {
     if path == mount {
         return true;
@@ -139,7 +140,7 @@ pub fn use_index(mount: &str, path: &str) -> bool {
         return false;
     }
     let rest = if mount == "/" { &path[1..] } else { &path[mount.len()..] };
-    rest.trim_start_matches('/').split('/').count() <= INDEX_DEPTH
+    rest.trim_start_matches('/').split('/').count() < INDEX_DEPTH
 }
 
 /// The mount (top-level node) that contains `path`: the longest one that is
@@ -249,10 +250,12 @@ mod tests {
     #[test]
     fn index_covers_depth_four_only() {
         assert!(use_index("/", "/"));
-        assert!(use_index("/", "/a/b/c/d"));
-        assert!(!use_index("/", "/a/b/c/d/e"));
+        // A node's children are one level deeper, so the index can list them
+        // only while the node is at most INDEX_DEPTH - 1 levels below the mount.
+        assert!(use_index("/", "/a/b/c"));
+        assert!(!use_index("/", "/a/b/c/d"));
         assert!(use_index("/mnt/x", "/mnt/x/a"));
-        assert!(!use_index("/mnt/x", "/mnt/x/a/b/c/d/e"));
+        assert!(!use_index("/mnt/x", "/mnt/x/a/b/c/d"));
     }
 
     #[test]

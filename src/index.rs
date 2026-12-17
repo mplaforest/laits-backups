@@ -130,6 +130,30 @@ impl Store {
             .map_err(|e| e.to_string())
     }
 
+    /// Note that `mount` was walked successfully, so the index covers it.
+    pub fn record_mount(&mut self, server_id: &str, mount: &str, now: i64) -> Result<(), String> {
+        self.conn
+            .exec_drop(
+                "INSERT INTO mounts (server_id, mount_hash, mount, last_seen)
+                 VALUES (?, UNHEX(SHA2(?, 256)), ?, ?)
+                 ON DUPLICATE KEY UPDATE last_seen = VALUES(last_seen)",
+                (server_id, mount, mount, now),
+            )
+            .map_err(|e| e.to_string())
+    }
+
+    /// True once `record_mount` has been called for `mount` on this host.
+    pub fn mount_indexed(&mut self, server_id: &str, mount: &str) -> Result<bool, String> {
+        let found: Option<i64> = self
+            .conn
+            .exec_first(
+                "SELECT 1 FROM mounts WHERE server_id = ? AND mount_hash = UNHEX(SHA2(?, 256))",
+                (server_id, mount),
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(found.is_some())
+    }
+
     /// Finish time of the most recent successful scan of this host.
     pub fn last_scan_ok(&mut self, server_id: &str) -> Result<Option<i64>, String> {
         let row: Option<Option<i64>> = self
@@ -335,6 +359,9 @@ pub fn scan_mounts_with(
         // when the walk finished cleanly.
         dirs_seen += rows.len() as u64;
         listed_mounts += 1;
+        if let Err(e) = store.record_mount(server_id, mount, now) {
+            errors.push(format!("{mount}: {e}"));
+        }
         if walk_complete(run.exit_code) {
             if let Err(e) = store.mark_gone_under(server_id, mount, now) {
                 errors.push(format!("{mount}: {e}"));

@@ -294,7 +294,7 @@ impl BackupApp {
         thread::spawn(move || {
             if let (Some(url), Some(mount)) = (db_url, mount)
                 && browse::use_index(&mount, &path)
-                && let Some((paths, scanned_at)) = read_index(&url, &server.id, &path)
+                && let Some((paths, scanned_at)) = read_index(&url, &server.id, &mount, &path)
             {
                 let result = Ok(paths);
                 let _ = tx.send((
@@ -711,9 +711,13 @@ fn now_secs() -> i64 {
 }
 
 /// Children of `path` and the scan time, from the directory index. `None` when
-/// the index is unreachable or the host has never been scanned successfully.
-fn read_index(url: &str, server_id: &str, path: &str) -> Option<(Vec<String>, i64)> {
+/// the index is unreachable, the mount has not been indexed yet, or the host
+/// has never been scanned successfully.
+fn read_index(url: &str, server_id: &str, mount: &str, path: &str) -> Option<(Vec<String>, i64)> {
     let mut store = Store::connect(url).ok()?;
+    if !store.mount_indexed(server_id, mount).ok()? {
+        return None;
+    }
     let scanned_at = store.last_scan_ok(server_id).ok()??;
     let kids = store.children(server_id, path).ok()?;
     Some((kids, scanned_at))

@@ -42,6 +42,7 @@ fn scan_indexes_new_directories_and_drops_removed_ones() {
     let first = scan_server(&mut store, &server, tick);
     assert_eq!(first.status, ScanStatus::Ok, "{:?}", first.error);
     assert!(first.dirs_seen > 0);
+    assert!(store.mount_indexed(&id, "/var").unwrap(), "/var was walked but not recorded");
     let kids = store.children(&id, &base).unwrap();
     assert!(kids.contains(&format!("{base}/one")), "children: {kids:?}");
 

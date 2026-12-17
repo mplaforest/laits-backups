@@ -26,3 +26,24 @@ fn upsert_then_mark_gone_then_recreate() {
     s.upsert_walk(&sid, "/data", &[row(&long, "/data", 1)], 300).unwrap();
     assert_eq!(s.children(&sid, "/data").unwrap().len(), 2);
 }
+
+#[test]
+fn mount_is_indexed_only_after_it_is_recorded() {
+    let Some(url) = url() else { return };
+    let mut s = Store::connect(&url).unwrap();
+    let sid = format!("mount-test-{}-{}", std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());
+    assert!(!s.mount_indexed(&sid, "/data").unwrap());
+    s.record_mount(&sid, "/data", 100).unwrap();
+    s.record_mount(&sid, "/data", 200).unwrap();
+    assert!(s.mount_indexed(&sid, "/data").unwrap());
+    assert!(!s.mount_indexed(&sid, "/new").unwrap());
+}
+
+#[test]
+fn connect_errors_do_not_echo_the_password() {
+    let err = Store::connect("mysql://laits_backup:hunter2-secret@localhost:notaport/laits_backup")
+        .err()
+        .expect("bad url must fail");
+    assert!(!err.contains("hunter2-secret"), "error leaks the password: {err}");
+}
