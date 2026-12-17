@@ -1,7 +1,7 @@
 //! Directory index: remote walk, parsing, and the MariaDB store.
 
 use mysql::prelude::Queryable;
-use mysql::{Pool, PooledConn, TxOpts};
+use mysql::{Conn, Opts, TxOpts};
 
 use crate::browse::{self, SKIPPED_PATHS};
 use crate::config::Server;
@@ -18,7 +18,7 @@ pub struct DirRow {
 
 /// Connection to the index database.
 pub struct Store {
-    conn: PooledConn,
+    conn: Conn,
 }
 
 const SCHEMA: &[&str] = &[
@@ -55,10 +55,11 @@ const SCHEMA: &[&str] = &[
 ];
 
 impl Store {
-    /// Open a pooled connection and create the tables if needed.
+    /// Open one connection and create the tables if needed. A single connection
+    /// per store keeps many concurrent listings within the server's limit.
     pub fn connect(url: &str) -> Result<Store, String> {
-        let pool = Pool::new(url).map_err(|e| format!("database url: {e}"))?;
-        let conn = pool.get_conn().map_err(|e| format!("connecting to database: {e}"))?;
+        let opts = Opts::from_url(url).map_err(|e| format!("database url: {e}"))?;
+        let conn = Conn::new(opts).map_err(|e| format!("connecting to database: {e}"))?;
         let mut store = Store { conn };
         store.migrate()?;
         Ok(store)

@@ -47,3 +47,23 @@ fn connect_errors_do_not_echo_the_password() {
         .expect("bad url must fail");
     assert!(!err.contains("hunter2-secret"), "error leaks the password: {err}");
 }
+
+#[test]
+fn many_concurrent_stores_do_not_exhaust_the_server() {
+    // The picker opens one Store per listing request; a burst of expansions
+    // must not run the server out of connections.
+    let Some(url) = url() else { return };
+    let handles: Vec<_> = (0..40)
+        .map(|_| {
+            let url = url.clone();
+            std::thread::spawn(move || {
+                let mut s = Store::connect(&url).map_err(|e| e.to_string())?;
+                s.last_scan_ok("no-such-host").map_err(|e| e.to_string())?;
+                Ok::<(), String>(())
+            })
+        })
+        .collect();
+    for h in handles {
+        h.join().unwrap().expect("store connect under load");
+    }
+}
