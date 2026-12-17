@@ -50,6 +50,8 @@ pub enum Listing {
     Children {
         path: String,
         result: Result<Vec<String>, String>,
+        /// Set when the listing came from the directory index: the scan time.
+        indexed_at: Option<i64>,
     },
 }
 
@@ -122,6 +124,43 @@ pub fn find_mut<'a>(nodes: &'a mut [Node], path: &str) -> Option<&'a mut Node> {
         }
     }
     None
+}
+
+/// Levels below a mount point that the directory index covers.
+pub const INDEX_DEPTH: usize = 4;
+
+/// True when `path` is `mount` or lies at most `INDEX_DEPTH` levels below it,
+/// which is what the index walk stores.
+pub fn use_index(mount: &str, path: &str) -> bool {
+    if path == mount {
+        return true;
+    }
+    if !is_ancestor(mount, path) {
+        return false;
+    }
+    let rest = if mount == "/" { &path[1..] } else { &path[mount.len()..] };
+    rest.trim_start_matches('/').split('/').count() <= INDEX_DEPTH
+}
+
+/// The mount (top-level node) that contains `path`: the longest one that is
+/// `path` itself or an ancestor of it.
+pub fn mount_for(mounts: &[Node], path: &str) -> Option<String> {
+    mounts
+        .iter()
+        .map(|n| n.path.as_str())
+        .filter(|m| *m == path || is_ancestor(m, path))
+        .max_by_key(|m| m.len())
+        .map(str::to_string)
+}
+
+/// Human-readable age of a timestamp `secs` seconds old.
+pub fn describe_age(secs: i64) -> String {
+    match secs {
+        s if s < 60 => "just now".into(),
+        s if s < 3600 => format!("{} min ago", s / 60),
+        s if s < 86400 => format!("{} h ago", s / 3600),
+        s => format!("{} days ago", s / 86400),
+    }
 }
 
 fn is_ancestor(ancestor: &str, path: &str) -> bool {
@@ -197,5 +236,35 @@ mod tests {
         nodes[1].children.as_mut().unwrap()[0].loading = true;
         assert!(find_mut(&mut nodes, "/usr/local").unwrap().loading);
         assert!(find_mut(&mut nodes, "/usr/nope").is_none());
+    }
+
+    #[test]
+    fn describe_age_is_coarse_and_readable() {
+        assert_eq!(describe_age(5), "just now");
+        assert_eq!(describe_age(600), "10 min ago");
+        assert_eq!(describe_age(7200), "2 h ago");
+        assert_eq!(describe_age(3 * 86400), "3 days ago");
+    }
+
+    #[test]
+    fn index_covers_depth_four_only() {
+        assert!(use_index("/", "/"));
+        assert!(use_index("/", "/a/b/c/d"));
+        assert!(!use_index("/", "/a/b/c/d/e"));
+        assert!(use_index("/mnt/x", "/mnt/x/a"));
+        assert!(!use_index("/mnt/x", "/mnt/x/a/b/c/d/e"));
+    }
+
+    #[test]
+    fn mount_for_picks_longest_enclosing_mount() {
+        let mounts = vec![
+            Node::new("/".into(), false),
+            Node::new("/home".into(), false),
+            Node::new("/home/alice_mnt".into(), false),
+        ];
+        assert_eq!(mount_for(&mounts, "/home/x").as_deref(), Some("/home"));
+        assert_eq!(mount_for(&mounts, "/home/alice_mnt/y").as_deref(), Some("/home/alice_mnt"));
+        assert_eq!(mount_for(&mounts, "/usr/x").as_deref(), Some("/"));
+        assert_eq!(mount_for(&mounts, "/home").as_deref(), Some("/home"));
     }
 }

@@ -6,8 +6,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use eframe::egui;
 
 use crate::browse::{self, Listing, Node};
-use crate::config::{Config, Server};
+use crate::config::{self, Config, Server};
 use crate::ssh;
+use laits_backup::index::Store;
 
 /// Directory tree for one server, as shown in the central panel.
 #[derive(Default)]
@@ -15,6 +16,8 @@ struct Tree {
     nodes: Vec<Node>,
     loading: bool,
     error: Option<String>,
+    /// Scan time of the directory index this tree was loaded from, if any.
+    indexed_at: Option<i64>,
 }
 
 /// Result of a background connection test: (server id, outcome).
@@ -112,15 +115,31 @@ pub struct BackupApp {
     listing_tx: Sender<(String, Listing)>,
     listing_rx: Receiver<(String, Listing)>,
     status: Option<(String, bool)>, // (message, is_error)
+    /// URL of the directory index database, when it is configured and reachable.
+    db_url: Option<String>,
 }
 
 impl BackupApp {
     pub fn new() -> Self {
         let (result_tx, result_rx) = mpsc::channel();
         let (listing_tx, listing_rx) = mpsc::channel();
-        let (config, status) = match Config::load() {
+        let (config, mut status) = match Config::load() {
             Ok(c) => (c, None),
             Err(e) => (Config::default(), Some((e, true))),
+        };
+        let db_url = match config::load_db_config() {
+            Ok(Some(db)) => match Store::connect(&db.url) {
+                Ok(_) => Some(db.url),
+                Err(e) => {
+                    status = Some((format!("Directory index unavailable, using live listing: {e}"), false));
+                    None
+                }
+            },
+            Ok(None) => None,
+            Err(e) => {
+                status = Some((format!("Directory index unavailable, using live listing: {e}"), false));
+                None
+            }
         };
         Self {
             config,
@@ -135,6 +154,7 @@ impl BackupApp {
             listing_tx,
             listing_rx,
             status,
+            db_url,
         }
     }
 
@@ -265,12 +285,29 @@ impl BackupApp {
         });
     }
 
-    fn spawn_children(&self, server: &Server, path: String) {
+    /// List the children of `path`, from the directory index when it covers the
+    /// path and the host has been scanned, otherwise by querying the host.
+    fn spawn_children(&self, server: &Server, path: String, mount: Option<String>) {
         let tx = self.listing_tx.clone();
         let server = server.clone();
+        let db_url = self.db_url.clone();
         thread::spawn(move || {
+            if let (Some(url), Some(mount)) = (db_url, mount)
+                && browse::use_index(&mount, &path)
+                && let Some((paths, scanned_at)) = read_index(&url, &server.id, &path)
+            {
+                let result = Ok(paths);
+                let _ = tx.send((
+                    server.id.clone(),
+                    Listing::Children { path, result, indexed_at: Some(scanned_at) },
+                ));
+                return;
+            }
             let result = browse::list_children(&server, &path);
-            let _ = tx.send((server.id.clone(), Listing::Children { path, result }));
+            let _ = tx.send((
+                server.id.clone(),
+                Listing::Children { path, result, indexed_at: None },
+            ));
         });
     }
 
@@ -291,7 +328,10 @@ impl BackupApp {
                         Err(e) => tree.error = Some(e),
                     }
                 }
-                Listing::Children { path, result } => {
+                Listing::Children { path, result, indexed_at } => {
+                    if indexed_at.is_some() {
+                        tree.indexed_at = indexed_at;
+                    }
                     if let Some(node) = browse::find_mut(&mut tree.nodes, &path) {
                         node.loading = false;
                         match result {
@@ -606,6 +646,10 @@ impl BackupApp {
                 } else {
                     let selected = browse::selected_paths(&tree.nodes).len();
                     ui.label(format!("{selected} directories selected"));
+                    if let Some(scanned_at) = tree.indexed_at {
+                        let age = now_secs() - scanned_at;
+                        ui.label(format!("Directory index updated {}", browse::describe_age(age)));
+                    }
                     ui.separator();
                     egui::ScrollArea::vertical()
                         .auto_shrink([false, false])
@@ -616,7 +660,8 @@ impl BackupApp {
             }
 
             for path in requests {
-                self.spawn_children(&server, path);
+                let mount = self.trees.get(&id).and_then(|t| browse::mount_for(&t.nodes, &path));
+                self.spawn_children(&server, path, mount);
             }
             if retry {
                 self.trees.remove(&id);
@@ -659,6 +704,19 @@ impl eframe::App for BackupApp {
         self.setup_window(&ctx);
         self.delete_window(&ctx);
     }
+}
+
+fn now_secs() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
+}
+
+/// Children of `path` and the scan time, from the directory index. `None` when
+/// the index is unreachable or the host has never been scanned successfully.
+fn read_index(url: &str, server_id: &str, path: &str) -> Option<(Vec<String>, i64)> {
+    let mut store = Store::connect(url).ok()?;
+    let scanned_at = store.last_scan_ok(server_id).ok()??;
+    let kids = store.children(server_id, path).ok()?;
+    Some((kids, scanned_at))
 }
 
 /// Nanosecond timestamp in hex: unique enough for one user's server list.
