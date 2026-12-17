@@ -161,6 +161,25 @@ impl Store {
     }
 }
 
+/// Take an exclusive lock on `path`. The lock is held for as long as the
+/// returned file is open. Fails if another process holds it.
+pub fn acquire_lock(path: &std::path::Path) -> Result<std::fs::File, String> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("creating {}: {e}", dir.display()))?;
+    }
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(path)
+        .map_err(|e| format!("opening {}: {e}", path.display()))?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(std::fs::TryLockError::WouldBlock) => Err("another laits-backupd is running".into()),
+        Err(std::fs::TryLockError::Error(e)) => Err(format!("locking {}: {e}", path.display())),
+    }
+}
+
 /// Remote command listing directories up to 4 levels below `mount`, staying on
 /// that filesystem. Output is NUL-separated.
 pub fn walk_command(mount: &str) -> String {
@@ -371,6 +390,18 @@ mod tests {
         let rows = parse_walk_output("/", "/proc\0/proc/1\0/sys\0/home\0");
         let paths: Vec<&str> = rows.iter().map(|r| r.path.as_str()).collect();
         assert_eq!(paths, vec!["/home"]);
+    }
+
+    #[test]
+    fn second_lock_is_refused_while_first_is_held() {
+        let dir = std::env::temp_dir().join(format!("laits-lock-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("lock");
+        let first = acquire_lock(&path).unwrap();
+        assert!(acquire_lock(&path).is_err());
+        drop(first);
+        assert!(acquire_lock(&path).is_ok());
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
 
