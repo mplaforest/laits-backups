@@ -3,7 +3,7 @@
 use mysql::prelude::Queryable;
 use mysql::{Pool, PooledConn, TxOpts};
 
-use crate::browse::SKIPPED_PATHS;
+use crate::browse::{self, SKIPPED_PATHS};
 use crate::config::Server;
 use crate::ssh;
 
@@ -212,6 +212,130 @@ fn depth_below(mount: &str, path: &str) -> u32 {
     rest.split('/').filter(|c| !c.is_empty()).count() as u32
 }
 
+/// Outcome of one scan of a host.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScanStatus {
+    Ok,
+    Partial,
+    Failed,
+}
+
+impl ScanStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ScanStatus::Ok => "ok",
+            ScanStatus::Partial => "partial",
+            ScanStatus::Failed => "failed",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScanReport {
+    pub status: ScanStatus,
+    pub dirs_seen: u64,
+    pub error: Option<String>,
+}
+
+/// A walk is complete only when `find` exits 0. A non-zero exit (for example an
+/// unreadable subdirectory) means rows beneath it may be missing, so they must
+/// not be marked gone.
+pub fn walk_complete(exit_code: Option<i32>) -> bool {
+    exit_code == Some(0)
+}
+
+/// Scan every mount of `server` and record the result in `store`. `now` is
+/// called at the start and at the end of the scan.
+pub fn scan_server(store: &mut Store, server: &Server, now: impl Fn() -> i64) -> ScanReport {
+    let started = now();
+    let report = scan_mounts(store, server, started);
+    let finished = now();
+    if let Err(e) = store.record_scan(
+        &server.id,
+        started,
+        finished,
+        report.status.as_str(),
+        report.error.as_deref(),
+        report.dirs_seen,
+    ) {
+        eprintln!("recording scan of {}: {e}", server.name);
+    }
+    report
+}
+
+fn scan_mounts(store: &mut Store, server: &Server, now: i64) -> ScanReport {
+    let mounts = match browse::list_mounts(server) {
+        Ok(m) => m,
+        Err(e) => {
+            return ScanReport {
+                status: ScanStatus::Failed,
+                dirs_seen: 0,
+                error: Some(e),
+            };
+        }
+    };
+    let walk = |mount: &str| ssh::run_remote_status(server, &walk_command(mount));
+    scan_mounts_with(store, &server.id, mounts, &walk, now)
+}
+
+/// Walk each mount with `walk` and record the results. Split out from
+/// `scan_server` so the partial-walk rules can be tested without a host.
+pub fn scan_mounts_with(
+    store: &mut Store,
+    server_id: &str,
+    mounts: Vec<String>,
+    walk: &dyn Fn(&str) -> Result<ssh::RemoteRun, String>,
+    now: i64,
+) -> ScanReport {
+    if mounts.is_empty() {
+        return ScanReport {
+            status: ScanStatus::Failed,
+            dirs_seen: 0,
+            error: Some("no mount points reported".into()),
+        };
+    }
+
+    let mut dirs_seen = 0u64;
+    let mut errors: Vec<String> = Vec::new();
+    // Mounts whose walk returned a listing, complete or not.
+    let mut listed_mounts = 0usize;
+    for mount in &mounts {
+        let run = match walk(mount) {
+            Ok(run) => run,
+            Err(e) => {
+                errors.push(format!("{mount}: {e}"));
+                continue;
+            }
+        };
+        let rows = parse_walk_output(mount, &run.stdout);
+        if let Err(e) = store.upsert_walk(server_id, mount, &rows, now) {
+            errors.push(format!("{mount}: {e}"));
+            continue;
+        }
+        // Rows present in this walk are kept; absent ones are only marked gone
+        // when the walk finished cleanly.
+        dirs_seen += rows.len() as u64;
+        listed_mounts += 1;
+        if walk_complete(run.exit_code) {
+            if let Err(e) = store.mark_gone_under(server_id, mount, now) {
+                errors.push(format!("{mount}: {e}"));
+            }
+        } else {
+            errors.push(format!("{mount}: find exited with {:?}, not marking rows gone", run.exit_code));
+        }
+    }
+
+    let status = if errors.is_empty() {
+        ScanStatus::Ok
+    } else if listed_mounts == 0 {
+        ScanStatus::Failed
+    } else {
+        ScanStatus::Partial
+    };
+    let error = (!errors.is_empty()).then(|| errors.join("; "));
+    ScanReport { status, dirs_seen, error }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -247,5 +371,17 @@ mod tests {
         let rows = parse_walk_output("/", "/proc\0/proc/1\0/sys\0/home\0");
         let paths: Vec<&str> = rows.iter().map(|r| r.path.as_str()).collect();
         assert_eq!(paths, vec!["/home"]);
+    }
+}
+
+#[cfg(test)]
+mod scan_status_tests {
+    use super::*;
+
+    #[test]
+    fn only_exit_zero_is_a_complete_walk() {
+        assert!(walk_complete(Some(0)));
+        assert!(!walk_complete(Some(1)));
+        assert!(!walk_complete(None));
     }
 }

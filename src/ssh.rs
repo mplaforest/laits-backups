@@ -102,10 +102,18 @@ fn base_command(server: &Server) -> Result<Command, String> {
     Ok(cmd)
 }
 
-/// Run `command` on the server and return its stdout. A non-zero exit is
-/// tolerated when stdout has data (for example `find` hitting a directory it
-/// cannot read); connection and authentication failures are errors.
-pub fn run_remote(server: &Server, command: &str) -> Result<String, String> {
+/// Output of a remote command and its exit status.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteRun {
+    pub stdout: String,
+    pub stderr: String,
+    /// `None` when the remote process was killed by a signal.
+    pub exit_code: Option<i32>,
+}
+
+/// Run `command` on the server. Connection and authentication failures are
+/// errors; any other exit is returned to the caller with its status.
+pub fn run_remote_status(server: &Server, command: &str) -> Result<RemoteRun, String> {
     let output = base_command(server)?
         .arg(command)
         .stdin(Stdio::null())
@@ -114,15 +122,31 @@ pub fn run_remote(server: &Server, command: &str) -> Result<String, String> {
 
     let stdout = String::from_utf8_lossy(&output.stdout).to_string();
     let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-    let ssh_failed = matches!(output.status.code(), Some(255) | None);
-    if ssh_failed || (!output.status.success() && stdout.is_empty()) {
+    let exit_code = output.status.code();
+    if matches!(exit_code, Some(255) | None) {
         return Err(if stderr.is_empty() {
             format!("ssh exited with {}", output.status)
         } else {
             stderr
         });
     }
-    Ok(stdout)
+    Ok(RemoteRun { stdout, stderr, exit_code })
+}
+
+/// Run `command` on the server and return its stdout. A non-zero exit is
+/// tolerated when stdout has data (for example `find` hitting a directory it
+/// cannot read); connection and authentication failures are errors. Callers
+/// that need to know about partial output use `run_remote_status`.
+pub fn run_remote(server: &Server, command: &str) -> Result<String, String> {
+    let run = run_remote_status(server, command)?;
+    if run.exit_code != Some(0) && run.stdout.is_empty() {
+        return Err(if run.stderr.is_empty() {
+            format!("remote command exited with {:?}", run.exit_code)
+        } else {
+            run.stderr
+        });
+    }
+    Ok(run.stdout)
 }
 
 /// Quote a value for a POSIX shell (the remote side of ssh).
